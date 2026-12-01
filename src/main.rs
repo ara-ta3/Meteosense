@@ -1,3 +1,4 @@
+mod atmosphere;
 mod chart;
 mod config;
 mod http;
@@ -16,7 +17,7 @@ use clap::Parser;
 use crate::config::{Config, SlackBot};
 
 #[derive(Parser)]
-#[command(about = "毎時の気圧データを分析してSlackに通知します")]
+#[command(about = "気圧と大気の状態を分析してSlackに通知します")]
 struct Cli {
     #[arg(long, help = "Slackに投稿せず、分析結果を標準出力に表示する")]
     dry_run: bool,
@@ -55,7 +56,18 @@ fn run(cli: Cli) -> Result<()> {
     let agent = http::agent();
     let hourly = weather::fetch(&agent, &config, reference)?;
     let analysis = pressure::analyze(&hourly, reference)?;
-    let report = slack::Report::new(&analysis, &config.location_name, config.timezone);
+    let conditions = atmosphere::fetch_conditions(&agent, &config, reference)?;
+    let air = match atmosphere::fetch_air(&agent, &config, reference) {
+        Ok(air) => Some(air),
+        Err(error) => {
+            eprintln!(
+                "meteosense: 大気質データを取得できませんでした: {error:#}。気圧と気象の通知は続行します"
+            );
+            None
+        }
+    };
+    let health = atmosphere::summarize(&conditions, air.as_ref(), reference, config.timezone)?;
+    let report = slack::Report::new(&analysis, health, &config.location_name, config.timezone);
     let chart_png = if slack.is_some() || cli.chart.is_some() {
         Some(chart::render_png(&hourly, reference, config.timezone)?)
     } else {

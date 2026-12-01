@@ -8,13 +8,14 @@ use serde_json::{Value, json};
 use ureq::Agent;
 use url::Url;
 
+use crate::atmosphere::HealthSummary;
 use crate::config::SlackBot;
 use crate::http::{request_error, response_error};
 use crate::pressure::{AlertLevel, Analysis, IntervalChange, WindowChange};
 
 const SERVICE: &str = "Slack";
-const ATTRIBUTION: &str = "気象データ: Open-Meteo";
-const ATTRIBUTION_LINK: &str = "気象データ: <https://open-meteo.com/|Open-Meteo>";
+const ATTRIBUTION: &str = "気象・大気質データ: Open-Meteo（大気質は CAMS）";
+const ATTRIBUTION_LINK: &str = "気象・大気質データ: <https://open-meteo.com/|Open-Meteo>（大気質は <https://atmosphere.copernicus.eu/|CAMS>）";
 const CHART_FILENAME: &str = "pressure.png";
 const CHART_TITLE: &str = "前後24時間の気圧";
 const CHART_ALT_TEXT: &str = "前後24時間の気圧グラフ";
@@ -31,10 +32,17 @@ pub(crate) struct Report {
     max_drop: String,
     max_rise: String,
     large_rise: bool,
+    health_headline: String,
+    health_body: String,
 }
 
 impl Report {
-    pub(crate) fn new(analysis: &Analysis, location_name: &str, timezone: Tz) -> Self {
+    pub(crate) fn new(
+        analysis: &Analysis,
+        health: HealthSummary,
+        location_name: &str,
+        timezone: Tz,
+    ) -> Self {
         Self {
             title: format!("Meteosense | {location_name}"),
             reference_local: local_time(analysis.reference, timezone),
@@ -48,6 +56,8 @@ impl Report {
                 .max_rise
                 .as_ref()
                 .is_some_and(WindowChange::is_large_rise),
+            health_headline: health.headline,
+            health_body: health.body,
         }
     }
 
@@ -69,6 +79,12 @@ impl Report {
         if self.large_rise {
             text.push_str("\n大きな気圧上昇を予測");
         }
+        write!(
+            text,
+            "\n\n体調に関わりそうな大気\n目安: {}\n{}",
+            self.health_headline, self.health_body
+        )
+        .expect("Stringへの書き込みは失敗しない");
         write!(text, "\n\n{ATTRIBUTION}").expect("Stringへの書き込みは失敗しない");
         text
     }
@@ -94,6 +110,10 @@ impl Report {
                     {
                         "type": "mrkdwn",
                         "text": format!("*警戒レベル*\n*{alert}*")
+                    },
+                    {
+                        "type": "mrkdwn",
+                        "text": format!("*大気の目安*\n*{}*", self.health_headline)
                     },
                     {
                         "type": "mrkdwn",
@@ -136,6 +156,14 @@ impl Report {
                         self.max_drop,
                         self.max_rise
                     )
+                }
+            }),
+            json!({"type": "divider"}),
+            json!({
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": format!("*体調に関わりそうな大気*\n{}", self.health_body)
                 }
             }),
             json!({
@@ -332,7 +360,12 @@ mod tests {
             })
             .collect();
         let analysis = analyze(&hourly, reference).unwrap();
-        Report::new(&analysis, "Sample Location", chrono_tz::Asia::Tokyo)
+        let health = HealthSummary {
+            headline: "やや注意（紫外線）".into(),
+            body: "紫外線 現在 1.0（弱い）、今後24時間の最大 6.0（強い）。目安: やや注意（紫外線）"
+                .into(),
+        };
+        Report::new(&analysis, health, "Sample Location", chrono_tz::Asia::Tokyo)
     }
 
     #[test]
@@ -358,7 +391,10 @@ mod tests {
                  過去の気圧変化（モデル値）\n差分 = 現在の気圧 − 各時点の気圧\n{past}\n\n\
                  今後の気圧変化（予報）\n差分 = 各時点の気圧 − 現在の気圧\n{future}\n\n\
                  今後24時間の最大6時間低下量\n{drop}\n\n今後24時間の最大6時間上昇量\n{rise}\n\
-                 大きな気圧上昇を予測\n\n気象データ: Open-Meteo"
+                 大きな気圧上昇を予測\n\n\
+                 体調に関わりそうな大気\n目安: やや注意（紫外線）\n\
+                 紫外線 現在 1.0（弱い）、今後24時間の最大 6.0（強い）。目安: やや注意（紫外線）\n\n\
+                 気象・大気質データ: Open-Meteo（大気質は CAMS）"
             )
         );
         assert_eq!(
@@ -376,6 +412,7 @@ mod tests {
                         "fields": [
                             {"type": "mrkdwn", "text": "*基準時刻*\n2026-01-01 18:00"},
                             {"type": "mrkdwn", "text": "*警戒レベル*\n*警戒*"},
+                            {"type": "mrkdwn", "text": "*大気の目安*\n*やや注意（紫外線）*"},
                             {"type": "mrkdwn", "text": "*現在の気圧（0h）*\n`1013.2` hPa"},
                             {"type": "mrkdwn", "text": "*最大6時間低下*\n-6.0 hPa（2026-01-01 18:00 〜 2026-01-02 00:00）"}
                         ]
@@ -409,9 +446,17 @@ mod tests {
                             )
                         }
                     },
+                    {"type": "divider"},
+                    {
+                        "type": "section",
+                        "text": {
+                            "type": "mrkdwn",
+                            "text": "*体調に関わりそうな大気*\n紫外線 現在 1.0（弱い）、今後24時間の最大 6.0（強い）。目安: やや注意（紫外線）"
+                        }
+                    },
                     {
                         "type": "context",
-                        "elements": [{"type": "mrkdwn", "text": "気象データ: <https://open-meteo.com/|Open-Meteo>"}]
+                        "elements": [{"type": "mrkdwn", "text": "気象・大気質データ: <https://open-meteo.com/|Open-Meteo>（大気質は <https://atmosphere.copernicus.eu/|CAMS>）"}]
                     }
                 ]
             })

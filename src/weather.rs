@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use ureq::Agent;
 
 use crate::config::Config;
@@ -36,8 +37,35 @@ pub(crate) fn fetch(
     let start = (reference - horizon).format("%Y-%m-%dT%H:%M").to_string();
     let end = (reference + horizon).format("%Y-%m-%dT%H:%M").to_string();
 
+    let response: ForecastResponse = fetch_json(
+        agent,
+        SERVICE,
+        FORECAST_URL,
+        &[
+            ("latitude", latitude.as_str()),
+            ("longitude", longitude.as_str()),
+            ("cell_selection", "nearest"),
+            ("hourly", "pressure_msl"),
+            ("timezone", "GMT"),
+            ("timeformat", "unixtime"),
+            ("start_hour", start.as_str()),
+            ("end_hour", end.as_str()),
+        ],
+    )?;
+    response.into_hourly_pressure()
+}
+
+pub(crate) fn fetch_json<T>(
+    agent: &Agent,
+    service: &'static str,
+    url: &str,
+    query: &[(&str, &str)],
+) -> Result<T>
+where
+    T: DeserializeOwned,
+{
     retry_fetch(
-        || fetch_once(agent, &latitude, &longitude, &start, &end),
+        || fetch_json_once(agent, service, url, query),
         default_jitter,
         |attempt, error, delay| {
             eprintln!(
@@ -49,32 +77,29 @@ pub(crate) fn fetch(
     )
 }
 
-fn fetch_once(
+fn fetch_json_once<T>(
     agent: &Agent,
-    latitude: &str,
-    longitude: &str,
-    start: &str,
-    end: &str,
-) -> std::result::Result<HourlyPressure, FetchError> {
-    let mut response = agent
-        .get(FORECAST_URL)
-        .query("latitude", latitude)
-        .query("longitude", longitude)
-        .query("cell_selection", "nearest")
-        .query("hourly", "pressure_msl")
-        .query("timezone", "GMT")
-        .query("timeformat", "unixtime")
-        .query("start_hour", start)
-        .query("end_hour", end)
+    service: &'static str,
+    url: &str,
+    query: &[(&str, &str)],
+) -> std::result::Result<T, FetchError>
+where
+    T: DeserializeOwned,
+{
+    let mut request = agent.get(url);
+    for (key, value) in query {
+        request = request.query(*key, *value);
+    }
+    let mut response = request
         .config()
         .http_status_as_error(false)
         .build()
         .call()
-        .map_err(classify_transport_error)?;
+        .map_err(|error| classify_transport_error(service, error))?;
 
     let status = response.status().as_u16();
     if !response.status().is_success() {
-        let error = response_error(SERVICE, status);
+        let error = response_error(service, status);
         if is_retryable_status(status) {
             let retry_after = response
                 .headers()
@@ -88,15 +113,13 @@ fn fetch_once(
 
     response
         .body_mut()
-        .read_json::<ForecastResponse>()
+        .read_json::<T>()
         .map_err(|error| match error {
             ureq::Error::Json(_) => {
-                FetchError::Permanent(anyhow::anyhow!("Open-Meteoの応答JSONを解釈できません"))
+                FetchError::Permanent(anyhow::anyhow!("{service}の応答JSONを解釈できません"))
             }
-            other => classify_transport_error(other),
-        })?
-        .into_hourly_pressure()
-        .map_err(FetchError::Permanent)
+            other => classify_transport_error(service, other),
+        })
 }
 
 fn retry_fetch<T>(
@@ -120,7 +143,7 @@ fn retry_fetch<T>(
     unreachable!("MAX_ATTEMPTS is non-zero")
 }
 
-fn classify_transport_error(error: ureq::Error) -> FetchError {
+fn classify_transport_error(service: &str, error: ureq::Error) -> FetchError {
     let retryable = matches!(
         error,
         ureq::Error::Timeout(_)
@@ -128,7 +151,7 @@ fn classify_transport_error(error: ureq::Error) -> FetchError {
             | ureq::Error::ConnectionFailed
             | ureq::Error::HostNotFound
     );
-    let formatted = request_error(SERVICE, error);
+    let formatted = request_error(service, error);
     if retryable {
         FetchError::Retryable {
             error: formatted,
@@ -406,27 +429,30 @@ mod tests {
         }
 
         assert!(matches!(
-            classify_transport_error(ureq::Error::Timeout(ureq::Timeout::Connect)),
+            classify_transport_error(SERVICE, ureq::Error::Timeout(ureq::Timeout::Connect)),
             FetchError::Retryable { error, retry_after: None }
                 if error.to_string() == "Open-Meteo への通信がタイムアウトしました（connect）"
         ));
         assert!(matches!(
-            classify_transport_error(ureq::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::ConnectionReset,
-                "reset"
-            ))),
+            classify_transport_error(
+                SERVICE,
+                ureq::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "reset"
+                ))
+            ),
             FetchError::Retryable { .. }
         ));
         assert!(matches!(
-            classify_transport_error(ureq::Error::ConnectionFailed),
+            classify_transport_error(SERVICE, ureq::Error::ConnectionFailed),
             FetchError::Retryable { .. }
         ));
         assert!(matches!(
-            classify_transport_error(ureq::Error::HostNotFound),
+            classify_transport_error(SERVICE, ureq::Error::HostNotFound),
             FetchError::Retryable { .. }
         ));
         assert!(matches!(
-            classify_transport_error(ureq::Error::TooManyRedirects),
+            classify_transport_error(SERVICE, ureq::Error::TooManyRedirects),
             FetchError::Permanent(_)
         ));
     }
