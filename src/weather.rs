@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -9,6 +10,7 @@ use ureq::Agent;
 use crate::config::Config;
 use crate::http::{request_error, response_error};
 use crate::pressure::{HORIZON_HOURS, HourlyPressure, Pressure};
+use crate::temperature::{HourlyTemperature, Temperature};
 
 const FORECAST_URL: &str = "https://api.open-meteo.com/v1/forecast";
 const SERVICE: &str = "Open-Meteo";
@@ -25,11 +27,17 @@ enum FetchError {
     Permanent(anyhow::Error),
 }
 
+#[derive(Debug)]
+pub(crate) struct HourlyWeather {
+    pub pressure: HourlyPressure,
+    pub temperature: HourlyTemperature,
+}
+
 pub(crate) fn fetch(
     agent: &Agent,
     config: &Config,
     reference: DateTime<Utc>,
-) -> Result<HourlyPressure> {
+) -> Result<HourlyWeather> {
     let horizon = TimeDelta::hours(HORIZON_HOURS as i64);
     let latitude = config.latitude.to_string();
     let longitude = config.longitude.to_string();
@@ -55,13 +63,13 @@ fn fetch_once(
     longitude: &str,
     start: &str,
     end: &str,
-) -> std::result::Result<HourlyPressure, FetchError> {
+) -> std::result::Result<HourlyWeather, FetchError> {
     let mut response = agent
         .get(FORECAST_URL)
         .query("latitude", latitude)
         .query("longitude", longitude)
         .query("cell_selection", "nearest")
-        .query("hourly", "pressure_msl")
+        .query("hourly", "pressure_msl,temperature_2m")
         .query("timezone", "GMT")
         .query("timeformat", "unixtime")
         .query("start_hour", start)
@@ -95,7 +103,7 @@ fn fetch_once(
             }
             other => classify_transport_error(other),
         })?
-        .into_hourly_pressure()
+        .into_hourly_weather()
         .map_err(FetchError::Permanent)
 }
 
@@ -180,60 +188,104 @@ struct ForecastResponse {
 #[derive(Deserialize)]
 struct HourlyUnits {
     pressure_msl: String,
+    temperature_2m: String,
 }
 
 #[derive(Deserialize)]
 struct HourlyResponse {
     time: Vec<i64>,
     pressure_msl: Vec<Option<f64>>,
+    temperature_2m: Vec<Option<f64>>,
 }
 
 impl ForecastResponse {
-    fn into_hourly_pressure(self) -> Result<HourlyPressure> {
+    fn into_hourly_weather(self) -> Result<HourlyWeather> {
         ensure!(
             self.hourly_units.pressure_msl == "hPa",
             "Open-Meteoの気圧データの単位がhPaではありません"
         );
-
-        let HourlyResponse { time, pressure_msl } = self.hourly;
         ensure!(
-            time.len() == pressure_msl.len(),
-            "Open-Meteoの時刻と気圧の件数が一致しません"
+            self.hourly_units.temperature_2m == "°C",
+            "Open-Meteoの気温データの単位が°Cではありません"
         );
+
+        let HourlyResponse {
+            time,
+            pressure_msl,
+            temperature_2m,
+        } = self.hourly;
         ensure!(
             time.windows(2).all(|pair| pair[0] < pair[1]),
             "Open-Meteoの時刻が昇順に並んでいません"
         );
-
-        time.into_iter()
-            .zip(pressure_msl)
-            .filter_map(|(timestamp, pressure)| pressure.map(|value| (timestamp, value)))
-            .map(|(timestamp, value)| {
-                let time = DateTime::from_timestamp(timestamp, 0)
-                    .context("Open-Meteoの時刻が範囲外です")?;
-                let pressure = Pressure::from_hpa(value)
-                    .with_context(|| format!("Open-Meteoの気圧データが不正です（{time}）"))?;
-                Ok((time, pressure))
+        let times = time
+            .into_iter()
+            .map(|timestamp| {
+                DateTime::from_timestamp(timestamp, 0).context("Open-Meteoの時刻が範囲外です")
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(HourlyWeather {
+            pressure: parse_series(
+                &times,
+                pressure_msl,
+                "Open-Meteoの時刻と気圧の件数が一致しません",
+                |time, value| {
+                    Pressure::from_hpa(value)
+                        .with_context(|| format!("Open-Meteoの気圧データが不正です（{time}）"))
+                },
+            )?,
+            temperature: parse_series(
+                &times,
+                temperature_2m,
+                "Open-Meteoの時刻と気温の件数が一致しません",
+                |time, value| {
+                    Temperature::from_celsius(value)
+                        .with_context(|| format!("Open-Meteoの気温データが不正です（{time}）"))
+                },
+            )?,
+        })
     }
+}
+
+fn parse_series<T>(
+    times: &[DateTime<Utc>],
+    values: Vec<Option<f64>>,
+    length_error: &str,
+    parse: impl Fn(DateTime<Utc>, f64) -> Result<T>,
+) -> Result<BTreeMap<DateTime<Utc>, T>> {
+    ensure!(times.len() == values.len(), "{length_error}");
+    let mut series = BTreeMap::new();
+    for (time, value) in times.iter().copied().zip(values) {
+        let Some(value) = value else {
+            continue;
+        };
+        series.insert(time, parse(time, value)?);
+    }
+    Ok(series)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::temperature::{HourlyTemperature, Temperature};
     use chrono::TimeZone;
 
     #[test]
     fn decodes_hourly_response_without_shifting_values_after_null() {
         let payload = r#"{
-            "hourly_units": {"time": "unixtime", "pressure_msl": "hPa"},
-            "hourly": {"time": [1767312000, 1767315600, 1767319200], "pressure_msl": [1013.2, null, 1012.4]}
+            "hourly_units": {"time": "unixtime", "pressure_msl": "hPa", "temperature_2m": "°C"},
+            "hourly": {
+                "time": [1767312000, 1767315600, 1767319200],
+                "pressure_msl": [1013.2, null, 1012.4],
+                "temperature_2m": [9.2, null, 11.1]
+            }
         }"#;
         let response: ForecastResponse = serde_json::from_str(payload).unwrap();
+        let weather = response.into_hourly_weather().unwrap();
 
         assert_eq!(
-            response.into_hourly_pressure().unwrap(),
+            weather.pressure,
             HourlyPressure::from([
                 (
                     Utc.with_ymd_and_hms(2026, 1, 2, 0, 0, 0).unwrap(),
@@ -245,21 +297,66 @@ mod tests {
                 ),
             ])
         );
+        assert_eq!(
+            weather.temperature,
+            HourlyTemperature::from([
+                (
+                    Utc.with_ymd_and_hms(2026, 1, 2, 0, 0, 0).unwrap(),
+                    Temperature::from_celsius(9.2).unwrap()
+                ),
+                (
+                    Utc.with_ymd_and_hms(2026, 1, 2, 2, 0, 0).unwrap(),
+                    Temperature::from_celsius(11.1).unwrap()
+                ),
+            ])
+        );
     }
 
     #[test]
     fn rejects_mismatched_array_lengths() {
         let response: ForecastResponse = serde_json::from_str(
             r#"{
-            "hourly_units": {"pressure_msl": "hPa"},
-            "hourly": {"time": [1767312000], "pressure_msl": []}
+            "hourly_units": {"pressure_msl": "hPa", "temperature_2m": "°C"},
+            "hourly": {"time": [1767312000], "pressure_msl": [], "temperature_2m": [9.2]}
         }"#,
         )
         .unwrap();
 
         assert_eq!(
-            response.into_hourly_pressure().unwrap_err().to_string(),
+            response.into_hourly_weather().unwrap_err().to_string(),
             "Open-Meteoの時刻と気圧の件数が一致しません"
+        );
+    }
+
+    #[test]
+    fn rejects_a_temperature_series_with_a_different_length() {
+        let response: ForecastResponse = serde_json::from_str(
+            r#"{
+            "hourly_units": {"pressure_msl": "hPa", "temperature_2m": "°C"},
+            "hourly": {"time": [1767312000], "pressure_msl": [1013.2], "temperature_2m": []}
+        }"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            response.into_hourly_weather().unwrap_err().to_string(),
+            "Open-Meteoの時刻と気温の件数が一致しません"
+        );
+    }
+
+    #[test]
+    fn rejects_an_unexpected_temperature_unit() {
+        let response: ForecastResponse = serde_json::from_str(
+            r#"{
+            "hourly_units": {"pressure_msl": "hPa", "temperature_2m": "°F"},
+            "hourly": {"time": [1767312000], "pressure_msl": [1013.2], "temperature_2m": [48.6]}
+        }"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            response.into_hourly_weather().unwrap_err().to_string(),
+            "Open-Meteoの気温データの単位が°Cではありません"
         );
     }
 
