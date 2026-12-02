@@ -37,7 +37,7 @@ cargo build --locked --release
 | `SLACK_BOT_TOKEN` | SlackアプリのBot User OAuth Token（`xoxb-...`）。通常実行時に必須 |
 | `SLACK_CHANNEL_ID` | 投稿先チャンネルのID（`C`または`G`で始まる）。通常実行時に必須 |
 
-通常実行では分析結果を Block Kit のリッチなメッセージとして投稿し、前後24時間の気圧グラフPNGを同じメッセージに添付する。Incoming Webhookではファイルを添付できないため、[Slack Web API](https://docs.slack.dev/messaging/working-with-files/) のファイルアップロードを使う。
+通常実行では分析結果を Block Kit のリッチなメッセージとして投稿し、前後24時間の気圧グラフと気温グラフのPNGを同じメッセージに別画像として添付する。Incoming Webhookではファイルを添付できないため、[Slack Web API](https://docs.slack.dev/messaging/working-with-files/) のファイルアップロードを使う。
 
 1. [Slack API](https://api.slack.com/apps) でアプリを作成し、OAuth & Permissions の Bot Token Scopes に `files:write` を追加する。
 2. ワークスペースへインストールし、Bot User OAuth Token を `SLACK_BOT_TOKEN` に設定する。
@@ -57,17 +57,17 @@ Bot Tokenは秘密情報として扱い、`.env` の読み取り権限を利用�
 
 エラーは標準エラー出力に表示し、非ゼロのステータスで終了する。
 
-### 気圧グラフの書き出し
+### グラフの書き出し
 
-`--chart <出力先.png>` を追加すると、前後24時間の気圧グラフをPNGで保存する。
+`--chart <出力先.png>` で前後24時間の気圧グラフ、`--temperature-chart <出力先.png>` で同じ時間範囲の気温グラフをPNGで保存する。
 
 ```sh
-(set -a && . ./.env && ./target/release/meteosense --dry-run --chart /tmp/pressure.png)
+(set -a && . ./.env && ./target/release/meteosense --dry-run --chart /tmp/pressure.png --temperature-chart /tmp/temperature.png)
 ```
 
-Plottersで、Open-Meteoから取得した差分計算前の毎時気圧49点を描画する。基準時刻を縦線で示し、過去のモデル値を実線、今後の予報を破線で表示する。横軸の各目盛りには時間差（`-24h` など）と、その時点の時刻（`MM/DD HH:MM`、設定されたタイムゾーン）を表示する。毎時データが欠けている場合や、出力先のファイルが既に存在する場合はエラーになる。
+Plottersで、Open-Meteoから取得した毎時の値49点を描画する。気圧は差分計算前の海面更正気圧、気温は地上2mの気温で、それぞれ別の画像にする。基準時刻を縦線で示し、過去のモデル値を実線、今後の予報を破線で表示する。横軸の各目盛りには時間差（`-24h` など）と、その時点の時刻（`MM/DD HH:MM`、設定されたタイムゾーン）を表示する。毎時データが欠けている場合や、出力先のファイルが既に存在する場合はエラーになる。
 
-通常のSlack投稿でも同じPNGを生成して添付する。`--chart` はローカル確認用の書き出しで、指定時は同じ描画結果をファイルにも残す。日本語の描画にはmacOSでヒラギノ角ゴシック、UbuntuでNoto Sans CJK JPを使用する。Ubuntuでビルド・描画する場合は `fontconfig`、`libfontconfig1-dev`、`fonts-noto-cjk` を用意する。
+通常のSlack投稿でも同じ2枚のPNGを生成し、1つのメッセージに添付する。`--chart` と `--temperature-chart` はローカル確認用の書き出しで、指定時は同じ描画結果をファイルにも残す。日本語の描画にはmacOSでヒラギノ角ゴシック、UbuntuでNoto Sans CJK JPを使用する。Ubuntuでビルド・描画する場合は `fontconfig`、`libfontconfig1-dev`、`fonts-noto-cjk` を用意する。
 
 ### 毎時実行
 
@@ -122,6 +122,6 @@ UTCで現在の時刻を時単位に切り下げ、基準時刻の24時間前か
 
 ## 気象データ
 
-出典は [Open-Meteo Weather Forecast API](https://open-meteo.com/en/docs)。海面更正気圧（`pressure_msl`）は地点の標高での気圧とは異なる。過去時刻の値にも気象モデルに基づく推定値が含まれ、観測地点での実測を示すものではない。通知する変化量は取得値からMeteosenseが算出する。
+出典は [Open-Meteo Weather Forecast API](https://open-meteo.com/en/docs)。海面更正気圧（`pressure_msl`）は地点の標高での気圧とは異なる。気温（`temperature_2m`）は地上2mの気温で、単位は°C。過去時刻の値にも気象モデルに基づく推定値が含まれ、観測地点での実測を示すものではない。通知する変化量は取得値からMeteosenseが算出する。
 
 公開APIの無料枠は非商用利用が対象で、毎分・毎時・日ごとに利用上限がある。データはCC BY 4.0で提供される。[Open-Meteo利用条件](https://open-meteo.com/en/terms)

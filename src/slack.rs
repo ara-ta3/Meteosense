@@ -15,9 +15,12 @@ use crate::pressure::{AlertLevel, Analysis, IntervalChange, WindowChange};
 const SERVICE: &str = "Slack";
 const ATTRIBUTION: &str = "気象データ: Open-Meteo";
 const ATTRIBUTION_LINK: &str = "気象データ: <https://open-meteo.com/|Open-Meteo>";
-const CHART_FILENAME: &str = "pressure.png";
-const CHART_TITLE: &str = "前後24時間の気圧";
-const CHART_ALT_TEXT: &str = "前後24時間の気圧グラフ";
+const PRESSURE_CHART_FILENAME: &str = "pressure.png";
+const PRESSURE_CHART_TITLE: &str = "前後24時間の気圧";
+const PRESSURE_CHART_ALT_TEXT: &str = "前後24時間の気圧グラフ";
+const TEMPERATURE_CHART_FILENAME: &str = "temperature.png";
+const TEMPERATURE_CHART_TITLE: &str = "前後24時間の気温";
+const TEMPERATURE_CHART_ALT_TEXT: &str = "前後24時間の気温グラフ";
 const GET_UPLOAD_URL: &str = "https://slack.com/api/files.getUploadURLExternal";
 const COMPLETE_UPLOAD: &str = "https://slack.com/api/files.completeUploadExternal";
 
@@ -145,31 +148,85 @@ impl Report {
         ]
     }
 
-    fn complete_upload_body(&self, channel_id: &str, file_id: &str) -> Value {
+    fn complete_upload_body(&self, channel_id: &str, files: &[UploadedChart]) -> Value {
+        let files = files
+            .iter()
+            .map(|file| json!({"id": file.id, "title": file.title}))
+            .collect::<Vec<_>>();
         json!({
             "channel_id": channel_id,
-            "files": [{"id": file_id, "title": CHART_TITLE}],
+            "files": files,
             "blocks": self.blocks(),
         })
     }
 }
 
-pub(crate) fn post(agent: &Agent, bot: &SlackBot, report: &Report, chart_png: &[u8]) -> Result<()> {
-    ensure!(!chart_png.is_empty(), "Slackへ投稿する気圧グラフが空です");
-    let (upload_url, file_id) = request_upload_url(agent, bot, chart_png.len())?;
-    upload_bytes(agent, &upload_url, chart_png)?;
-    complete_upload(agent, bot, report, bot.channel_id(), &file_id)?;
+struct ChartUpload<'a> {
+    filename: &'a str,
+    title: &'a str,
+    alt_text: &'a str,
+    png: &'a [u8],
+    empty_error: &'a str,
+}
+
+struct UploadedChart {
+    id: String,
+    title: String,
+}
+
+pub(crate) fn post(
+    agent: &Agent,
+    bot: &SlackBot,
+    report: &Report,
+    pressure_png: &[u8],
+    temperature_png: &[u8],
+) -> Result<()> {
+    let charts = [
+        ChartUpload {
+            filename: PRESSURE_CHART_FILENAME,
+            title: PRESSURE_CHART_TITLE,
+            alt_text: PRESSURE_CHART_ALT_TEXT,
+            png: pressure_png,
+            empty_error: "Slackへ投稿する気圧グラフが空です",
+        },
+        ChartUpload {
+            filename: TEMPERATURE_CHART_FILENAME,
+            title: TEMPERATURE_CHART_TITLE,
+            alt_text: TEMPERATURE_CHART_ALT_TEXT,
+            png: temperature_png,
+            empty_error: "Slackへ投稿する気温グラフが空です",
+        },
+    ];
+    let mut uploaded = Vec::with_capacity(charts.len());
+    for chart in charts {
+        ensure!(!chart.png.is_empty(), "{}", chart.empty_error);
+        let (upload_url, file_id) =
+            request_upload_url(agent, bot, chart.filename, chart.alt_text, chart.png.len())?;
+        upload_bytes(agent, &upload_url, chart.png)?;
+        uploaded.push(UploadedChart {
+            id: file_id,
+            title: chart.title.to_owned(),
+        });
+    }
+    complete_upload(agent, bot, report, bot.channel_id(), &uploaded)?;
     Ok(())
 }
 
-fn request_upload_url(agent: &Agent, bot: &SlackBot, length: usize) -> Result<(Url, String)> {
+fn request_upload_url(
+    agent: &Agent,
+    bot: &SlackBot,
+    filename: &str,
+    alt_text: &str,
+    length: usize,
+) -> Result<(Url, String)> {
+    let length = length.to_string();
     let mut response = agent
         .post(GET_UPLOAD_URL)
         .header("Authorization", format!("Bearer {}", bot.token()))
         .send_form([
-            ("filename", CHART_FILENAME),
-            ("length", &length.to_string()),
-            ("alt_txt", CHART_ALT_TEXT),
+            ("filename", filename),
+            ("length", length.as_str()),
+            ("alt_txt", alt_text),
         ])
         .map_err(|error| request_error(SERVICE, error))?;
     let body: UploadUrlResponse = read_api_json(&mut response)?;
@@ -201,12 +258,12 @@ fn complete_upload(
     bot: &SlackBot,
     report: &Report,
     channel_id: &str,
-    file_id: &str,
+    files: &[UploadedChart],
 ) -> Result<()> {
     let mut response = agent
         .post(COMPLETE_UPLOAD)
         .header("Authorization", format!("Bearer {}", bot.token()))
-        .send_json(report.complete_upload_body(channel_id, file_id))
+        .send_json(report.complete_upload_body(channel_id, files))
         .map_err(|error| request_error(SERVICE, error))?;
     let body: ApiStatus = read_api_json(&mut response)?;
     ensure_ok(body.ok, body.error.as_deref())
@@ -362,10 +419,25 @@ mod tests {
             )
         );
         assert_eq!(
-            report.complete_upload_body("C0123456789", "F012ABC3456"),
+            report.complete_upload_body(
+                "C0123456789",
+                &[
+                    UploadedChart {
+                        id: "F012ABC3456".into(),
+                        title: "前後24時間の気圧".into(),
+                    },
+                    UploadedChart {
+                        id: "F012ABC3457".into(),
+                        title: "前後24時間の気温".into(),
+                    },
+                ]
+            ),
             json!({
                 "channel_id": "C0123456789",
-                "files": [{"id": "F012ABC3456", "title": "前後24時間の気圧"}],
+                "files": [
+                    {"id": "F012ABC3456", "title": "前後24時間の気圧"},
+                    {"id": "F012ABC3457", "title": "前後24時間の気温"}
+                ],
                 "blocks": [
                     {
                         "type": "header",

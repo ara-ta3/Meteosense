@@ -3,6 +3,7 @@ mod config;
 mod http;
 mod pressure;
 mod slack;
+mod temperature;
 mod weather;
 
 use std::io::{self, Write};
@@ -16,7 +17,7 @@ use clap::Parser;
 use crate::config::{Config, SlackBot};
 
 #[derive(Parser)]
-#[command(about = "毎時の気圧データを分析してSlackに通知します")]
+#[command(about = "毎時の気圧を分析し、気圧と気温のグラフをSlackに通知します")]
 struct Cli {
     #[arg(long, help = "Slackに投稿せず、分析結果を標準出力に表示する")]
     dry_run: bool,
@@ -26,6 +27,12 @@ struct Cli {
         help = "指定したパスに気圧グラフのPNGを書き出す"
     )]
     chart: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "PNG",
+        help = "指定したパスに気温グラフのPNGを書き出す"
+    )]
+    temperature_chart: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -54,18 +61,39 @@ fn run(cli: Cli) -> Result<()> {
         .and_utc();
     let agent = http::agent();
     let hourly = weather::fetch(&agent, &config, reference)?;
-    let analysis = pressure::analyze(&hourly, reference)?;
+    let analysis = pressure::analyze(&hourly.pressure, reference)?;
     let report = slack::Report::new(&analysis, &config.location_name, config.timezone);
-    let chart_png = if slack.is_some() || cli.chart.is_some() {
-        Some(chart::render_png(&hourly, reference, config.timezone)?)
+    let pressure_png = if slack.is_some() || cli.chart.is_some() {
+        Some(chart::render_pressure_png(
+            &hourly.pressure,
+            reference,
+            config.timezone,
+        )?)
+    } else {
+        None
+    };
+    let temperature_png = if slack.is_some() || cli.temperature_chart.is_some() {
+        Some(chart::render_temperature_png(
+            &hourly.temperature,
+            reference,
+            config.timezone,
+        )?)
     } else {
         None
     };
     if let Some(path) = cli.chart {
         chart::save_png(
-            chart_png
+            pressure_png
                 .as_deref()
                 .context("気圧グラフの描画結果がありません")?,
+            &path,
+        )?;
+    }
+    if let Some(path) = cli.temperature_chart {
+        chart::save_png(
+            temperature_png
+                .as_deref()
+                .context("気温グラフの描画結果がありません")?,
             &path,
         )?;
     }
@@ -75,9 +103,12 @@ fn run(cli: Cli) -> Result<()> {
             &agent,
             &target,
             &report,
-            chart_png
+            pressure_png
                 .as_deref()
                 .context("Slackへ投稿する気圧グラフがありません")?,
+            temperature_png
+                .as_deref()
+                .context("Slackへ投稿する気温グラフがありません")?,
         ),
         None => writeln!(io::stdout().lock(), "{}", report.text())
             .context("分析結果を標準出力に書き込めません"),

@@ -18,6 +18,7 @@ fn help_is_available_without_slack_credentials() {
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("--dry-run"), "{help}");
     assert!(help.contains("--chart <PNG>"), "{help}");
+    assert!(help.contains("--temperature-chart <PNG>"), "{help}");
     assert!(help.contains("--help"), "{help}");
     assert_eq!(output.stderr, b"");
 }
