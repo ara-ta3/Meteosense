@@ -24,7 +24,7 @@ jobs:
         run: |
           rustup update stable
           cargo +stable build --locked --release
-      - name: Post pressure notification
+      - name: Post pressure and temperature charts
         env:
           METEOSENSE_LATITUDE: ${{ secrets.METEOSENSE_LATITUDE }}
           METEOSENSE_LONGITUDE: ${{ secrets.METEOSENSE_LONGITUDE }}
